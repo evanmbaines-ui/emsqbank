@@ -671,6 +671,16 @@ def import_questions_from_file(
     if PROJECT_ROOT not in resolved.parents and resolved != PROJECT_ROOT:
         raise ValueError("Question source must be inside the project folder.")
     raw = json.loads(resolved.read_text())
+    return import_question_rows(
+        raw, source_label, activate, batch_id, notes, actor,
+        source_hash=file_sha256(resolved), source_rel=relative_project_path(resolved),
+    )
+
+
+def import_question_rows(
+    raw: list, source_label: str, activate: bool, batch_id: str, notes: str, actor: str,
+    *, source_hash: str, source_rel: str,
+) -> dict:
     if not isinstance(raw, list):
         raise ValueError("Question source must be a JSON list.")
     validation_errors = []
@@ -687,8 +697,6 @@ def import_questions_from_file(
     revised = 0
     imported_at = utc_now()
     batch_id = slugify(batch_id or f"{source_label}_{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}")
-    source_hash = file_sha256(resolved)
-    source_rel = relative_project_path(resolved)
     target_state = "voting" if activate else "paused"
     records = []
     existing_by_content_hash: dict[str, list[str]] = {}
@@ -2405,6 +2413,30 @@ class RequestHandler(BaseHTTPRequestHandler):
 
         if path == "/api/admin/import-questions":
             if not self.require_admin():
+                return
+            if "questions" in payload:
+                # Keep unpublished assessment material off the public source tree.
+                rows = payload["questions"]
+                label = str(payload.get("sourceLabel", "")).strip()
+                batch_id = str(payload.get("batchId", "")).strip()
+                activate = payload.get("activate", False)
+                if (not isinstance(rows, list) or not 1 <= len(rows) <= 500
+                        or not all(isinstance(q, dict) for q in rows)
+                        or not label or not batch_id or "sourcePath" in payload
+                        or not isinstance(activate, bool)):
+                    self.send_json({"error": "Invalid inline question batch."}, status=400)
+                    return
+                digest = hashlib.sha256(json.dumps(rows, sort_keys=True).encode()).hexdigest()
+                try:
+                    with DATA_LOCK:
+                        result = import_question_rows(
+                            rows, label, activate, batch_id, str(payload.get("notes", "")).strip(),
+                            "admin", source_hash=digest, source_rel=f"admin-upload/{digest}.json",
+                        )
+                except ValueError as exc:
+                    self.send_json({"error": str(exc)}, status=400)
+                    return
+                self.send_json({"ok": True, **result})
                 return
             source_path = Path(str(payload.get("sourcePath", "")))
             if not source_path.is_absolute():
