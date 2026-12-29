@@ -2313,9 +2313,26 @@ def llm_feedback_export() -> dict:
 class RequestHandler(BaseHTTPRequestHandler):
     server_version = "EMSQuestionBank/0.2"
 
+    def handle_beta(self, path, method):
+        if path != "/beta" and not path.startswith("/beta/"):
+            return False
+        # A beta failure must never change the routing of the original site.
+        try:
+            if __package__:
+                from .beta import server as pilot
+            else:
+                from beta import server as pilot
+            pilot.dispatch(self, method, ACCESS_CODES)
+        except Exception as exc:
+            self.log_error("Beta unavailable (%s)", type(exc).__name__)
+            self.send_json({"error": "Beta unavailable."}, status=503)
+        return True
+
     def do_GET(self):
         try:
             parsed = urlparse(self.path)
+            if self.handle_beta(parsed.path, "GET"):
+                return
             if parsed.path.startswith("/api/"):
                 self.handle_api_get(parsed.path, parse_qs(parsed.query))
             else:
@@ -2326,6 +2343,8 @@ class RequestHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         try:
             parsed = urlparse(self.path)
+            if self.handle_beta(parsed.path, "POST"):
+                return
             if parsed.path.startswith("/api/"):
                 self.handle_api_post(parsed.path)
             else:
@@ -3146,15 +3165,14 @@ class RequestHandler(BaseHTTPRequestHandler):
             self.end_headers()
             return
 
-        resolved = (PROJECT_ROOT / path.lstrip("/")).resolve()
-        if PROJECT_ROOT not in resolved.parents and resolved != PROJECT_ROOT:
-            self.send_error(403)
-            return
-        if resolved.is_dir():
-            resolved = resolved / "index.html"
-        if not resolved.exists() or not resolved.is_file():
+        if path in {"/web", "/web/"}:
+            path = "/web/index.html"
+        if path not in {"/web/index.html", "/web/app.js", "/web/styles.css",
+                        "/web/assets/emsqbank-logo.png", "/web/assets/bamc-fellowship-logo.png",
+                        "/web/assets/landing-ambulance-hero.png"}:
             self.send_error(404)
             return
+        resolved = WEB_ROOT / path.removeprefix("/web/")
         content_type = mimetypes.guess_type(str(resolved))[0] or "application/octet-stream"
         data = resolved.read_bytes()
         self.send_response(200)
